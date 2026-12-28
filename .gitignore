@@ -1,0 +1,17 @@
+﻿# Godot 4 generated cache
+.godot/
+.mono/
+export_presets.cfg
+*.translation
+
+# Heavy assets (share via Google Drive; comment this out if using Git LFS)
+assets/
+
+# Old backups & unused XR leftovers
+backup/
+addons/
+openxr_action_map.tres
+
+# OS junk
+.DS_Store
+Thumbs.db
