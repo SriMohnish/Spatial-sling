@@ -26,6 +26,7 @@ var slice_plane: Plane
 var slice_points: Array[Vector3] = []
 var slice_dots: Array[MeshInstance3D] = []
 var is_slicing: bool = false
+var slice_cut: Node3D   # Task 2: guide line + scalpel + scoring (scripts/slice_cut.gd)
 var last_slice_pos: Vector3 = Vector3.ZERO
 
 # FPV Robotic Arm nodes
@@ -50,8 +51,123 @@ var errors_mm: Array[float] = []
 var game_over: bool = false
 var last_hit_pos: Vector3 = Vector3.ZERO
 var has_aim_hit: bool = false
+var last_ray_from: Vector3 = Vector3.ZERO # camera ray used for the current aim
+var last_ray_dir: Vector3 = Vector3.FORWARD
+
+# --- Precision control (Phase 1) ---
+# Hold Ctrl = precision mode: the aim point moves PRECISION_SCALE x as far as your mouse.
+# The aim point is also smoothed a little to remove hand tremor.
+const PRECISION_SCALE: float = 0.2
+const AIM_SMOOTHING: float = 30.0 # higher = snappier, lower = smoother
+var aim_cursor: Vector2 = Vector2.ZERO # scaled cursor (screen pixels)
+var aim_smooth: Vector2 = Vector2.ZERO # smoothed cursor used for aiming
+var last_real_mouse: Vector2 = Vector2.ZERO
+var aim_cursor_ready: bool = false
+var precision_label: Label
+var depth_label: Label # live depth readout (Phase 2)
+# Drop-line depth cues: a thin line + ring on the table under the target and under the laser dot.
+# If the two rings are far apart or the lines differ in length, you are off in depth (use side view [2]).
+const TABLE_TOP_Y: float = -0.086
+var target_drop: MeshInstance3D
+var target_ring: MeshInstance3D
+var aim_drop: MeshInstance3D
+var aim_ring: MeshInstance3D
+
+# --- Zoom-scaled arm ---
+const ARM_BASE_DISTANCE: float = 0.42 # camera distance where the arm is full size
+const ARM_MIN_SCALE: float = 0.2      # smallest the arm gets when fully zoomed in
+var arm_scale: float = 1.0
+
+# --- Difficulty: target shrinks with zoom and with the round ---
+const TARGET_MIN_ZOOM_SCALE: float = 0.25
+const PROBE_PASS_MM: float = 10.0 # pass distance when the target is full size
+const PROBE_SIZE_BY_ROUND: Array[float] = [1.0, 0.85, 0.7, 0.55, 0.45]  # Task 1, rounds 1-5
+const PROBE_SPREAD_BY_ROUND: Array[float] = [0.012, 0.016, 0.020, 0.024, 0.028] # how far the target can spawn from the tumor (m)
+const SLICE_TILT_BY_ROUND: Array[float] = [10.0, 25.0, 35.0] # Task 2, max plane tilt (deg), rounds 1-3
+const SLICE_PASS_BY_ROUND: Array[float] = [10.0, 8.0, 6.0]   # Task 2, mean deviation to pass (mm)
+var zoom_target_scale: float = 1.0
+
+# --- Needle insertion (hold left-click to push the needle into the liver, release to stop) ---
+const INSERT_SPEED: float = 0.030      # m/s  (30 mm/s)
+const INSERT_SPEED_FINE: float = 0.008 # m/s  with Ctrl held
+const INSERT_MAX: float = 0.11         # m   deepest the needle can go
+const NEEDLE_LENGTH: float = 0.11    # m, FIXED shaft length (tip -> hub). The needle moves as a whole, it never grows.
+# Scoring mode. false = 2D scoring: only how well the cursor/needle line is on the target counts
+# (sideways miss), depth is ignored but still reported. true = real 3D tip-to-target distance.
+const SCORE_DEPTH: bool = true
+const NEEDLE_AIR_GAP: float = 0.010   # m: the needle hovers this far ABOVE the liver surface until you push
+const NEEDLE_PUNCTURE: float = 0.016  # m of tenting before the capsule gives way (used by the soft-tissue effect too)
+var insert_tip_mat: StandardMaterial3D
+var arm2_pivot: Node3D          # second arm (gripper) controlled by W / S
+var gripper_pivot: Node3D
+var gripper_open: float = 1.0   # 1 = open, 0 = closed
+var arm_body_mat: StandardMaterial3D   # the white arm/handle: GREEN = needle outside the liver, RED = inside
+var indicator_mats: Array = []   # hub parts that change colour: GREEN = needle outside the liver, RED = inside
+const NEEDLE_TILT_DEG: float = 0.0   # the needle is held tilted from the view ray so you can SEE the shaft; 0 = view-aligned
+var stab_log: Array = []             # every stab of the run: entry, tip, direction, target, error, points
+var review_root: Node3D              # the 3D review of all stabs after the last round
+var needle_hold_until: int = 0       # ms timestamp: keep the needle where it ended for a moment after a stab
+const NEEDLE_SHADER := """
+shader_type spatial;
+render_mode depth_test_disabled, cull_disabled;
+uniform float half_len = 0.05;       // half of the shaft length (m)
+uniform float radius = 0.0018;       // shaft radius (m)
+uniform float inside_mm = 0.0;       // how much of the tip end is inside the liver -> tinted red
+varying float ly;                    // position along the shaft, tip at -half_len
+varying float lx;
+void vertex() {
+	ly = VERTEX.y;
+	lx = VERTEX.x;
+}
+void fragment() {
+	float d = (ly + half_len) * 1000.0;           // mm measured from the tip
+	// slanted (bevelled) cut at the tip, like a real biopsy needle (about 20 degrees)
+	float bevel_mm = radius * 1000.0 * 5.5;
+	float cut = bevel_mm * (0.5 + 0.5 * clamp(lx / radius, -1.0, 1.0));
+	if (d < cut) discard;
+	// depth graduations from the tip: thin ring every 10 mm, bold ring every 50 mm
+	float m10 = step(fract(d / 10.0), 0.05) * step(12.0, d);
+	float m50 = step(fract(d / 50.0), 0.04) * step(12.0, d);
+	vec3 steel = vec3(0.78, 0.82, 0.86);
+	vec3 col = mix(steel, vec3(0.05, 0.06, 0.08), max(m10 * 0.85, m50));
+	col = mix(col, vec3(0.1, 0.9, 1.0), m50 * 0.7);
+	float inside = step(d, inside_mm);
+	col = mix(col, vec3(1.0, 0.30, 0.22), inside * 0.6);   // the part inside the tissue glows red
+	ALBEDO = col;
+	METALLIC = 0.7;
+	ROUGHNESS = 0.28;
+	float f = pow(1.0 - abs(dot(NORMAL, VIEW)), 2.0);
+	EMISSION = col * 0.45 + vec3(0.55, 0.75, 1.0) * f * 0.5 + vec3(0.9, 0.12, 0.08) * inside * 0.6;
+}
+"""
+var guided_mode: bool = false # tutorial: tracking aids ON. Main game: aids OFF (you judge depth yourself)
+var is_inserting: bool = false
+var insert_origin: Vector3 = Vector3.ZERO
+var insert_dir: Vector3 = Vector3.FORWARD
+var insert_ray_from: Vector3 = Vector3.ZERO
+var insert_depth: float = 0.0
+var needle_pivot: Node3D
+var needle_mesh: MeshInstance3D
+var needle_hub: Node3D
+var needle_mat: ShaderMaterial
+var insert_tip: MeshInstance3D
+var round_target_scale: float = 1.0
 
 func _ready() -> void:
+	# The scene file has no Atmosphere node, so the hospital room, lights and music never started.
+	# Add it from code (no .tscn edit, so no merge conflict); skipped if a scene already has one.
+	if find_atmosphere_node() == null:
+		var atmo = Node3D.new()
+		atmo.name = "Atmosphere"
+		atmo.set_script(load("res://scripts/atmosphere.gd"))
+		add_child(atmo)
+	# Cosmetic "game feel" pass (glow, holographic liver, reticles, dust, vignette, neon HUD).
+	if get_node_or_null("VisualFX") == null:
+		var fx = Node3D.new()
+		fx.name = "VisualFX"
+		fx.set_script(load("res://scripts/visual_fx.gd"))
+		add_child(fx)
+
 	for node in find_children("*", "MeshInstance3D", true, false):
 		var n = node.name.to_lower()
 		if "tumor" in n:
@@ -69,8 +185,15 @@ func _ready() -> void:
 
 	build_probe_target()
 	build_slice_plane()
+	slice_cut = Node3D.new()
+	slice_cut.set_script(load("res://scripts/slice_cut.gd"))
+	add_child(slice_cut)
 	build_fpv_robotic_arm()
 	build_ui()
+	build_precision_label()
+	build_depth_label()
+	build_depth_cues()
+	build_insert_needle()
 
 	update_camera()
 	show_main_menu()
@@ -83,11 +206,27 @@ func build_probe_target() -> void:
 	target_sphere.mesh = sphere
 
 	var mat = StandardMaterial3D.new()
-	mat.albedo_color = Color(0.10, 1.0, 0.35)
+	# Neon green: the complementary colour of the red liver, and unlike the cyan / magenta veins
+	# and the orange tumor. Saturated + dark halo so it stays readable on any background.
+	mat.albedo_color = Color(0.20, 1.0, 0.10)
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mat.no_depth_test = true
 	mat.render_priority = 10
 	target_sphere.material_override = mat
+
+	var halo = MeshInstance3D.new()
+	var halo_mesh = SphereMesh.new()
+	halo_mesh.radius = 0.0115
+	halo_mesh.height = 0.023
+	halo.mesh = halo_mesh
+	var halo_mat = StandardMaterial3D.new()
+	halo_mat.albedo_color = Color(0.0, 0.0, 0.0, 0.55)
+	halo_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	halo_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	halo_mat.no_depth_test = true
+	halo_mat.render_priority = 9
+	halo.material_override = halo_mat
+	target_sphere.add_child(halo)
 
 	var target_body = StaticBody3D.new()
 	var target_col = CollisionShape3D.new()
@@ -132,6 +271,8 @@ func build_fpv_robotic_arm() -> void:
 	joint_mat.metallic = 0.6
 	joint_mat.roughness = 0.4
 
+	arm_body_mat = body_mat
+	arm_body_mat.emission_enabled = true
 	var accent_mat = StandardMaterial3D.new()
 	accent_mat.albedo_color = Color(0.0, 0.72, 0.85)
 	accent_mat.emission_enabled = true
@@ -205,6 +346,51 @@ func build_fpv_robotic_arm() -> void:
 	laser_beam.rotation_degrees.x = 90.0
 	needle_holder.add_child(laser_beam)
 
+	# Second arm = the LEFT controller: a gripper. W closes it and pushes the needle in, S opens it and pulls back.
+	arm2_pivot = Node3D.new()
+	arm2_pivot.position = Vector3(-0.11, -0.08, -0.14)
+	camera.add_child(arm2_pivot)
+	var grip_mat = StandardMaterial3D.new()
+	grip_mat.albedo_color = Color(0.20, 0.24, 0.32)
+	grip_mat.metallic = 0.5
+	grip_mat.roughness = 0.3
+	var jaw_mat = StandardMaterial3D.new()
+	jaw_mat.albedo_color = Color(1.0, 0.65, 0.15)
+	jaw_mat.emission_enabled = true
+	jaw_mat.emission = Color(1.0, 0.5, 0.05)
+	jaw_mat.emission_energy_multiplier = 0.5
+	var j2 = MeshInstance3D.new()
+	var j2s = SphereMesh.new()
+	j2s.radius = 0.02
+	j2s.height = 0.04
+	j2s.material = grip_mat
+	j2.mesh = j2s
+	arm2_pivot.add_child(j2)
+	var fore2 = MeshInstance3D.new()
+	var f2 = CylinderMesh.new()
+	f2.top_radius = 0.008
+	f2.bottom_radius = 0.014
+	f2.height = 0.09
+	f2.material = grip_mat
+	fore2.mesh = f2
+	fore2.rotation_degrees.x = 90.0
+	fore2.position = Vector3(0, 0, -0.045)
+	arm2_pivot.add_child(fore2)
+	gripper_pivot = Node3D.new()
+	gripper_pivot.position = Vector3(0, 0, -0.095)
+	arm2_pivot.add_child(gripper_pivot)
+	for side in [-1.0, 1.0]:
+		var jaw_hinge = Node3D.new()
+		jaw_hinge.name = "JawL" if side < 0.0 else "JawR"
+		gripper_pivot.add_child(jaw_hinge)
+		var jaw = MeshInstance3D.new()
+		var jb = BoxMesh.new()
+		jb.size = Vector3(0.004, 0.006, 0.034)
+		jb.material = jaw_mat
+		jaw.mesh = jb
+		jaw.position = Vector3(0, 0, -0.017)
+		jaw_hinge.add_child(jaw)
+
 	laser_dot = MeshInstance3D.new()
 	var d_sphere = SphereMesh.new()
 	d_sphere.radius = 0.0025
@@ -259,10 +445,16 @@ func build_ui() -> void:
 	vbox.add_child(subtitle)
 
 	var btn_probe = Button.new()
-	btn_probe.text = "Task 1: Target Probe (5 Rounds)"
+	btn_probe.text = "Task 1: Needle Probe (5 Rounds)"
 	btn_probe.custom_minimum_size = Vector2(0, 42)
 	btn_probe.pressed.connect(start_probe_task)
 	vbox.add_child(btn_probe)
+
+	var btn_tutorial = Button.new()
+	btn_tutorial.text = "Tutorial: Guided Probe (aids on)"
+	btn_tutorial.custom_minimum_size = Vector2(0, 42)
+	btn_tutorial.pressed.connect(start_probe_task.bind(true))
+	vbox.add_child(btn_tutorial)
 
 	var btn_slice = Button.new()
 	btn_slice.text = "Task 2: Slice Resection (3 Rounds)"
@@ -308,6 +500,7 @@ func build_ui() -> void:
 	build_settings_panel()
 
 func show_main_menu() -> void:
+	clear_review()
 	current_mode = GameMode.MENU
 	game_over = false
 	is_slicing = false
@@ -318,6 +511,8 @@ func show_main_menu() -> void:
 	slice_plane_mesh.visible = false
 	laser_dot.visible = false
 	clear_slice_dots()
+	if slice_cut:
+		slice_cut.clear_all()
 	if marker:
 		marker.queue_free()
 		marker = null
@@ -326,7 +521,11 @@ func show_main_menu() -> void:
 	if settings_panel:
 		settings_panel.visible = false
 
-func start_probe_task() -> void:
+func start_probe_task(guided: bool = false) -> void:
+	guided_mode = guided
+	clear_review()
+	stab_log.clear()
+	cancel_insertion()
 	current_mode = GameMode.PROBE
 	current_round = 1
 	max_rounds = 5
@@ -341,9 +540,13 @@ func start_probe_task() -> void:
 	target_sphere.visible = true
 	slice_plane_mesh.visible = false
 	clear_slice_dots()
+	slice_cut.clear_all()
 
 	spawn_new_target()
-	update_hud("Aim arm & Left-click target | [T]: Toggle Liver | Right-drag: Orbit")
+	if guided_mode:
+		update_hud("TUTORIAL (aids on): mouse aims | hold W = deeper, S = back | left-click = stab")
+	else:
+		update_hud("Mouse aims the needle | hold W = deeper, S = back | left-click = stab | [2] side view")
 
 func start_slice_task() -> void:
 	current_mode = GameMode.SLICE
@@ -358,62 +561,208 @@ func start_slice_task() -> void:
 	hud_panel.visible = true
 	menu_btn.visible = true
 	target_sphere.visible = false
-	slice_plane_mesh.visible = true
+	slice_plane_mesh.visible = false      # the old cyan plane is gone: a guide line on the liver surface replaces it
+	clear_review()
+	cancel_insertion()
 	if marker:
 		marker.queue_free()
 		marker = null
 	set_liver_visibility(true)
 
 	spawn_new_slice_plane()
-	update_hud("Hold Left-click & drag along the cyan plane to slice | Right-drag: Orbit")
+	update_hud("SCALPEL: left-click + drag along the guide line | W deeper, S shallower | Right-drag: Orbit")
+
+# Each round the target is somewhere ELSE in the liver, smaller and deeper than the round before:
+#   round : place in the liver (fractions of the liver's width / length)   depth below the top surface
+const TARGET_SPOTS := [Vector2(0.50, 0.50), Vector2(0.28, 0.42), Vector2(0.72, 0.58), Vector2(0.40, 0.22), Vector2(0.62, 0.78)]
+const TARGET_DEPTH_BY_ROUND := [0.014, 0.026, 0.038, 0.050, 0.062]   # m below the surface (capped by the local thickness)
 
 func spawn_new_target() -> void:
+	var ri = clampi(current_round - 1, 0, PROBE_SIZE_BY_ROUND.size() - 1)
+	round_target_scale = PROBE_SIZE_BY_ROUND[ri]
+	apply_target_scale()
 	var base_pos = Vector3.ZERO
-	if tumor_mesh:
-		base_pos = tumor_mesh.global_transform * tumor_mesh.get_aabb().get_center()
-	elif liver_mesh:
+	if liver_mesh:
 		base_pos = liver_mesh.global_transform * liver_mesh.get_aabb().get_center()
-	var offset = Vector3(
-		randf_range(-0.02, 0.02),
-		randf_range(-0.012, 0.012),
-		randf_range(-0.02, 0.02)
-	)
+	var pos = base_pos
+	if liver_mesh:
+		var box: AABB = liver_mesh.global_transform * liver_mesh.get_aabb()
+		var space = get_world_3d().direct_space_state
+		var order = [ri, (ri + 1) % TARGET_SPOTS.size(), (ri + 2) % TARGET_SPOTS.size(), (ri + 3) % TARGET_SPOTS.size(), (ri + 4) % TARGET_SPOTS.size()]
+		var best_depth = -1.0
+		var cam_pos = camera.global_position
+		for k in order:       # first spot where the liver is really there
+			var f: Vector2 = TARGET_SPOTS[k] + Vector2(randf_range(-0.05, 0.05), randf_range(-0.05, 0.05))
+			var spot = Vector3(box.position.x + box.size.x * f.x, box.position.y + box.size.y * 0.5, box.position.z + box.size.z * f.y)
+			var dir = (spot - cam_pos).normalized()
+			# depth is measured ALONG YOUR VIEW: surface point the camera sees there + depth straight into the liver
+			var h = space.intersect_ray(PhysicsRayQueryParameters3D.create(cam_pos, cam_pos + dir * 3.0))
+			if not h:
+				continue
+			var thickness = 0.1
+			var e = space.intersect_ray(PhysicsRayQueryParameters3D.create(h.position + dir * 0.004, h.position + dir * 1.0))
+			if e:
+				thickness = (e.position - h.position).length()
+			var depth = min(TARGET_DEPTH_BY_ROUND[ri], thickness * 0.7)
+			if depth > best_depth:          # keep the deepest candidate; stop as soon as one reaches the wanted depth
+				best_depth = depth
+				pos = h.position + dir * depth
+			if depth >= TARGET_DEPTH_BY_ROUND[ri] * 0.9:
+				break
 	target_sphere.visible = true
-	target_sphere.global_position = base_pos + offset
-	# Keep target safely above the surgical table
-	target_sphere.global_position.y = max(target_sphere.global_position.y, -0.06)
+	target_sphere.global_position = pos
 
 func spawn_new_slice_plane() -> void:
+	# Task 2 no longer uses a floating plane: each round draws a cut guide on the liver's outer surface
+	if current_mode != GameMode.SLICE:
+		return
 	clear_slice_dots()
 	slice_points.clear()
+	slice_cut.new_round(current_round)
 
-	var center = Vector3.ZERO
-	if liver_mesh:
-		center = liver_mesh.global_transform * liver_mesh.get_aabb().get_center()
-	center += Vector3(randf_range(-0.02, 0.02), randf_range(-0.01, 0.01), randf_range(-0.02, 0.02))
+func build_depth_label() -> void:
+	depth_label = Label.new()
+	depth_label.add_theme_font_size_override("font_size", 16)
+	depth_label.add_theme_color_override("font_color", Color(0.62, 0.95, 1.0)) # soft cyan, matches the neon HUD
+	depth_label.position = Vector2(16, 120)
+	depth_label.visible = false
+	canvas.add_child(depth_label)
 
-	var rot_y = randf_range(-35.0, 35.0)
-	var rot_z = randf_range(-20.0, 20.0)
-	slice_plane_mesh.global_position = center
-	slice_plane_mesh.rotation_degrees = Vector3(0.0, rot_y, rot_z)
+func make_cue_mesh(color: Color, is_ring: bool) -> MeshInstance3D:
+	var mi = MeshInstance3D.new()
+	var cyl = CylinderMesh.new()
+	if is_ring:
+		cyl.top_radius = 0.010
+		cyl.bottom_radius = 0.010
+		cyl.height = 0.0006
+	else:
+		cyl.top_radius = 0.0007
+		cyl.bottom_radius = 0.0007
+		cyl.height = 1.0
+	mi.mesh = cyl
+	var m = StandardMaterial3D.new()
+	m.albedo_color = color
+	m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	m.no_depth_test = true
+	m.render_priority = 8
+	mi.material_override = m
+	mi.visible = false
+	add_child(mi)
+	return mi
 
-	# Plane normal is the local +Z axis of the QuadMesh
-	var normal = slice_plane_mesh.global_transform.basis.z.normalized()
-	slice_plane = Plane(normal, center)
+func build_depth_cues() -> void:
+	var green = Color(0.20, 1.0, 0.10)
+	var yellow = Color(0.55, 0.92, 1.0) # laser-dot drop line: soft cyan (name kept, colour changed)
+	target_drop = make_cue_mesh(green, false)
+	target_ring = make_cue_mesh(green, true)
+	aim_drop = make_cue_mesh(yellow, false)
+	aim_ring = make_cue_mesh(yellow, true)
 
-func _process(_delta: float) -> void:
-	update_arm_aim()
-	if current_mode == GameMode.SLICE and is_slicing and has_aim_hit and not game_over:
-		# Tightened from 0.004 (4mm) to 0.0015 (1.5mm) for accurate slicing
-		if slice_points.is_empty() or last_hit_pos.distance_to(last_slice_pos) > 0.0015:
-			add_slice_point(last_hit_pos)
+func place_drop_line(line: MeshInstance3D, ring: MeshInstance3D, p: Vector3, show: bool) -> void:
+	line.visible = show
+	ring.visible = show
+	if not show:
+		return
+	var h = max(p.y - TABLE_TOP_Y, 0.001)
+	(line.mesh as CylinderMesh).height = h
+	line.global_position = Vector3(p.x, TABLE_TOP_Y + h * 0.5, p.z)
+	ring.global_position = Vector3(p.x, TABLE_TOP_Y + 0.0006, p.z)
 
-func update_arm_aim() -> void:
-	var mouse_pos = get_viewport().get_mouse_position()
+func update_depth_cues() -> void:
+	if target_drop == null:
+		return
+	var active = current_mode == GameMode.PROBE and not game_over and target_sphere.visible and guided_mode
+	place_drop_line(target_drop, target_ring, target_sphere.global_position, active)
+	place_drop_line(aim_drop, aim_ring, last_hit_pos, active and has_aim_hit)
+
+# Live depth cue: how far below the liver surface (along the laser) the target lies.
+func update_depth_readout() -> void:
+	if depth_label == null:
+		return
+	if current_mode != GameMode.PROBE or game_over or not has_aim_hit or not target_sphere.visible or not guided_mode:
+		depth_label.visible = false
+		return
+	if is_inserting:
+		var t = target_sphere.global_position
+		var tip = insert_origin + insert_dir * insert_depth
+		var along = (t - insert_origin).dot(insert_dir)
+		var depth_err = (insert_depth - along) * 1000.0
+		var side = (t - insert_origin).cross(insert_dir).length() * 1000.0
+		var d_txt = "too deep" if depth_err > 0.0 else "too shallow"
+		depth_label.text = "Needle depth %.0f mm\nTip to target %.1f mm (pass %.1f)\nSideways %.1f | %s %.1f mm" % [insert_depth * 1000.0, tip.distance_to(t) * 1000.0, probe_pass_mm(), side, d_txt, abs(depth_err)]
+		depth_label.visible = true
+		return
+	var to_target = target_sphere.global_position - last_ray_from
+	var target_along = to_target.dot(last_ray_dir)          # distance to the target along the ray
+	var surface_along = (last_hit_pos - last_ray_from).dot(last_ray_dir)  # distance to the surface hit
+	var depth_mm = (target_along - surface_along) * 1000.0  # >0: target is below the surface
+	var miss_mm = probe_miss_mm()
+	var status = ""
+	var gauge = ""
+	if depth_mm >= 0.0:
+		status = "Depth: INSIDE liver, %.0f mm deep" % depth_mm
+		# text gauge: surface [....o....] 120 mm; "o" = where the target sits along the depth
+		var slots = 20
+		var pos_idx = int(clamp(depth_mm / 120.0 * slots, 0, slots - 1))
+		for i in slots:
+			gauge += "o" if i == pos_idx else "-"
+		gauge = "Surface [" + gauge + "] 120"
+	else:
+		status = "Depth: ABOVE surface by %.0f mm" % -depth_mm
+		gauge = "Surface [o-------------------]"
+	var on_line = "  >> ON LINE <<" if miss_mm < probe_pass_mm() else ""
+	depth_label.text = "Miss %.1f / pass %.1f mm | ball %d%%%s\n%s\n%s\n[1] Top  [2] Side  [3] Angle" % [miss_mm, probe_pass_mm(), int(target_scale_total() * 100.0), on_line, status, gauge]
+	depth_label.visible = true
+
+func build_precision_label() -> void:
+	precision_label = Label.new()
+	precision_label.text = "PRECISION %.1fx" % PRECISION_SCALE
+	precision_label.add_theme_color_override("font_color", Color(0.15, 1.0, 0.35))
+	precision_label.add_theme_font_size_override("font_size", 18)
+	precision_label.position = Vector2(16, 90)
+	precision_label.visible = false
+	canvas.add_child(precision_label)
+
+# Returns the screen position used for aiming (scaled + smoothed mouse).
+var debug_aim_override: Vector2 = Vector2(-1, -1)   # test hook: when >= 0 the aim ignores the real mouse
+func get_aim_mouse_pos(delta: float) -> Vector2:
+	if debug_aim_override.x >= 0.0:
+		return debug_aim_override
+	var real = get_viewport().get_mouse_position()
+	if not aim_cursor_ready:
+		aim_cursor = real
+		aim_smooth = real
+		last_real_mouse = real
+		aim_cursor_ready = true
+	var precision = Input.is_key_pressed(KEY_CTRL)
+	if precision:
+		aim_cursor += (real - last_real_mouse) * PRECISION_SCALE
+		aim_cursor = aim_cursor.clamp(Vector2.ZERO, Vector2(get_viewport().get_visible_rect().size))
+	else:
+		aim_cursor = real # normal mode follows the mouse (smoothing glides back after Ctrl release)
+	last_real_mouse = real
+	aim_smooth = aim_smooth.lerp(aim_cursor, 1.0 - exp(-AIM_SMOOTHING * delta))
+	if precision_label:
+		precision_label.visible = precision and current_mode != GameMode.MENU
+	return aim_smooth
+
+func _process(delta: float) -> void:
+	update_insertion(delta)
+	update_arm_aim(delta)
+
+func update_arm_aim(delta: float = 0.016) -> void:
+	var mouse_pos = get_aim_mouse_pos(delta)
 	var from = camera.project_ray_origin(mouse_pos)
-	var to = from + camera.project_ray_normal(mouse_pos) * 5.0
+	last_ray_from = from
+	last_ray_dir = camera.project_ray_normal(mouse_pos)
+	var to = from + last_ray_dir * 5.0
 	var query = PhysicsRayQueryParameters3D.create(from, to)
 	var result = get_world_3d().direct_space_state.intersect_ray(query)
+	if is_inserting:
+		# the needle is locked to the entry point and direction chosen when you pressed
+		last_ray_from = insert_ray_from
+		last_ray_dir = insert_dir
+		result = {"position": insert_origin, "normal": camera.global_transform.basis.z}
 
 	var aim_point: Vector3
 	var hit_front_face = result and result.normal.dot(camera.global_transform.basis.z) > 0.0
@@ -434,29 +783,404 @@ func update_arm_aim() -> void:
 			laser_dot.material_override = d_mat
 
 		if current_mode == GameMode.SLICE:
-			var err_mm = abs(slice_plane.distance_to(aim_point)) * 1000.0
-			if err_mm < 5.0:
+			var err_mm = slice_cut.cursor_error_mm()       # distance from the cursor to the guide line
+			if err_mm < slice_pass_mm() * 0.5:
 				d_mat.albedo_color = Color(0.15, 1.0, 0.35) # On plane
-			elif err_mm < 10.0:
-				d_mat.albedo_color = Color(1.0, 0.9, 0.15) # Close
+			elif err_mm < slice_pass_mm():
+				d_mat.albedo_color = Color(1.0, 0.62, 0.18) # Close (amber)
 			else:
 				d_mat.albedo_color = Color(1.0, 0.25, 0.25) # Too far off
 		elif current_mode == GameMode.PROBE:
-			var dist_mm = aim_point.distance_to(target_sphere.global_position) * 1000.0
-			d_mat.albedo_color = Color(0.15, 1.0, 0.35) if dist_mm < 10.0 else Color.CYAN
+			var dist_mm = probe_miss_mm()
+			d_mat.albedo_color = Color(0.15, 1.0, 0.35) if (guided_mode and dist_mm < probe_pass_mm()) else Color.CYAN
 	else:
 		aim_point = from + camera.project_ray_normal(mouse_pos) * distance
 		aim_point.y = max(aim_point.y, -0.085) # Prevent needle dipping below the table
 		has_aim_hit = false
 		laser_dot.visible = false
 
-	if arm_pivot.global_position.distance_to(aim_point) > 0.02:
-		arm_pivot.look_at(aim_point, camera.global_transform.basis.y)
+	update_depth_readout()
+	update_depth_cues()
+	update_needle_hover()
 
-	var beam_len = clamp(needle_tip.global_position.distance_to(aim_point), 0.01, 2.0)
+	var look_pt = aim_point
+	if needle_pivot and needle_pivot.visible:
+		look_pt = needle_hub.global_position     # the arm holds the needle by its hub
+	if arm_pivot.global_position.distance_to(look_pt) > 0.02:
+		arm_pivot.look_at(look_pt, camera.global_transform.basis.y)
+
+	update_gripper_arm(aim_point, delta)
+	var beam_len = clamp(needle_tip.global_position.distance_to(look_pt), 0.01, 2.0)
+	# The beam is a child of the (scaled) arm, so convert world length to local length.
+	var local_len = beam_len / arm_scale
 	var cyl = laser_beam.mesh as CylinderMesh
-	cyl.height = beam_len
-	laser_beam.position = Vector3(0, 0, -0.148 - (beam_len * 0.5))
+	cyl.height = local_len
+	laser_beam.position = Vector3(0, 0, -0.148 - (local_len * 0.5))
+
+# After the last round: draw every needle you placed (coloured by score) with a ghost of that round's target.
+func clear_review() -> void:
+	if review_root:
+		review_root.queue_free()
+		review_root = null
+
+func show_review() -> void:
+	clear_review()
+	review_root = Node3D.new()
+	add_child(review_root)
+	for e in stab_log:
+		var pts: int = e["points"]
+		var col = Color(0.15, 1.0, 0.35) if pts >= 75 else (Color(1.0, 0.75, 0.15) if pts > 0 else Color(1.0, 0.25, 0.22))
+		var dir: Vector3 = e["dir"]
+		var tip: Vector3 = e["tip"]
+		# the needle as you left it (fixed length shaft behind the tip)
+		var shaft = MeshInstance3D.new()
+		var cyl = CylinderMesh.new()
+		cyl.top_radius = 0.0015
+		cyl.bottom_radius = 0.0015
+		cyl.height = NEEDLE_LENGTH
+		shaft.mesh = cyl
+		var m = StandardMaterial3D.new()
+		m.albedo_color = col
+		m.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		m.no_depth_test = true
+		m.render_priority = 9
+		shaft.material_override = m
+		review_root.add_child(shaft)
+		var up = Vector3.UP if abs(dir.dot(Vector3.UP)) < 0.98 else Vector3.RIGHT
+		shaft.global_transform = Transform3D(Basis.looking_at(dir, up) * Basis(Vector3.RIGHT, deg_to_rad(90.0)), tip - dir * NEEDLE_LENGTH * 0.5)
+		# ghost of the target of that round
+		var ghost = MeshInstance3D.new()
+		var sp = SphereMesh.new()
+		sp.radius = 0.009 * float(e["target_scale"])
+		sp.height = sp.radius * 2.0
+		ghost.mesh = sp
+		var gm = StandardMaterial3D.new()
+		gm.albedo_color = Color(col.r, col.g, col.b, 0.35)
+		gm.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		gm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		gm.no_depth_test = true
+		gm.render_priority = 8
+		ghost.material_override = gm
+		review_root.add_child(ghost)
+		ghost.global_position = e["target"]
+		# tip dot (no text next to the needles: the numbers are only in the top-right report)
+		var dot = MeshInstance3D.new()
+		var ds = SphereMesh.new()
+		ds.radius = 0.0025
+		ds.height = 0.005
+		dot.mesh = ds
+		dot.material_override = m
+		review_root.add_child(dot)
+		dot.global_position = tip
+
+# The gripper (left arm) points at the needle and closes while W is held (the 'push').
+func update_gripper_arm(aim_point: Vector3, delta: float) -> void:
+	if arm2_pivot == null:
+		return
+	arm2_pivot.visible = current_mode == GameMode.PROBE or current_mode == GameMode.SLICE
+	arm2_pivot.scale = Vector3.ONE * arm_scale
+	var target_point = needle_hub.global_position if (needle_pivot and needle_pivot.visible) else aim_point
+	if arm2_pivot.global_position.distance_to(target_point) > 0.02:
+		arm2_pivot.look_at(target_point, camera.global_transform.basis.y)
+	var closing = Input.is_key_pressed(KEY_W)
+	gripper_open = move_toward(gripper_open, 0.0 if closing else 1.0, delta * 6.0)
+	var ang = deg_to_rad(4.0 + 22.0 * gripper_open)
+	for hinge in gripper_pivot.get_children():
+		hinge.rotation.y = ang if hinge.name == "JawR" else -ang
+
+func target_scale_total() -> float:
+	return zoom_target_scale * round_target_scale
+
+# Pass distance (mm) shrinks together with the target ball.
+func probe_pass_mm() -> float:
+	return PROBE_PASS_MM * target_scale_total()
+
+# Cursor dot, hit marker, drop lines and rings all shrink when you zoom in (same as the target).
+func apply_zoom_scales() -> void:
+	var z = zoom_target_scale
+	if laser_dot:
+		laser_dot.scale = Vector3.ONE * z
+	if marker:
+		marker.scale = Vector3.ONE * z
+	for ring in [target_ring, aim_ring]:
+		if ring:
+			ring.scale = Vector3(z, 1.0, z)
+	for line in [target_drop, aim_drop]:
+		if line:
+			line.scale = Vector3(z, 1.0, z)
+
+func apply_target_scale() -> void:
+	if target_sphere:
+		target_sphere.scale = Vector3.ONE * target_scale_total()
+
+func slice_pass_mm() -> float:
+	return SLICE_PASS_BY_ROUND[clampi(current_round - 1, 0, SLICE_PASS_BY_ROUND.size() - 1)]
+
+func build_insert_needle() -> void:
+	# Biopsy-needle look: thin steel cannula with a bevelled tip and depth rings,
+	# a clear Luer hub, a coloured gauge collar and a grip. Pivot = entry point, needle runs along -Z.
+	needle_pivot = Node3D.new()
+	needle_pivot.visible = false
+	add_child(needle_pivot)
+	needle_mesh = MeshInstance3D.new()
+	var cyl = CylinderMesh.new()
+	cyl.top_radius = 0.0018
+	cyl.bottom_radius = 0.0018
+	cyl.height = 0.01
+	cyl.radial_segments = 20
+	needle_mesh.mesh = cyl
+	needle_mesh.rotation_degrees.x = 90.0 # cylinder axis now along Z (+Y of the mesh -> +Z, the hub side)
+	var sh = Shader.new()
+	sh.code = NEEDLE_SHADER
+	needle_mat = ShaderMaterial.new()
+	needle_mat.shader = sh
+	needle_mat.render_priority = 7
+	needle_mesh.material_override = needle_mat
+	needle_pivot.add_child(needle_mesh)
+	# hub parts (all opaque/translucent plastic, parented to a node we move to the back end)
+	needle_hub = Node3D.new()
+	needle_pivot.add_child(needle_hub)
+	var parts = [
+		# [radius_top, radius_bottom, height, z_offset, colour, alpha]  (z measured back from the hub root)
+		[0.0030, 0.0018, 0.010, 0.005, Color(0.55, 0.85, 1.0), 0.55],   # clear Luer cone
+		[0.0045, 0.0045, 0.004, 0.012, Color(0.10, 0.75, 0.35), 1.0],   # coloured gauge collar
+		[0.0042, 0.0042, 0.026, 0.027, Color(0.16, 0.18, 0.22), 1.0],   # grip body
+		[0.0050, 0.0050, 0.003, 0.0415, Color(0.75, 0.78, 0.82), 1.0],  # end cap
+	]
+	for pp in parts:
+		var m = MeshInstance3D.new()
+		var c = CylinderMesh.new()
+		c.top_radius = pp[0]
+		c.bottom_radius = pp[1]
+		c.height = pp[2]
+		c.radial_segments = 20
+		m.mesh = c
+		m.rotation_degrees.x = -90.0 if pp[0] < pp[1] else 90.0
+		m.position = Vector3(0, 0, pp[3])
+		var mat = StandardMaterial3D.new()
+		mat.albedo_color = Color(pp[4].r, pp[4].g, pp[4].b, pp[5])
+		if pp[5] < 1.0:
+			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+		mat.roughness = 0.35
+		mat.metallic = 0.2
+		mat.emission_enabled = true
+		mat.emission = pp[4]
+		mat.emission_energy_multiplier = 0.25
+		m.material_override = mat
+		needle_hub.add_child(m)
+		if pp[3] != 0.027:   # every hub part except the dark grip body shows the indicator colour
+			indicator_mats.append(mat)
+	# small marker at the tip (only shown in the tutorial)
+	insert_tip = MeshInstance3D.new()
+	var ts = SphereMesh.new()
+	ts.radius = 0.0016
+	ts.height = 0.0032
+	var tm = StandardMaterial3D.new()
+	tm.albedo_color = Color(1.0, 0.9, 0.2)
+	tm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	tm.no_depth_test = true
+	tm.render_priority = 12
+	ts.material = tm
+	insert_tip.mesh = ts
+	insert_tip.visible = false
+	insert_tip_mat = tm
+	add_child(insert_tip)
+
+func start_insertion() -> void:
+	is_inserting = true
+	insert_dir = needle_axis_for(last_ray_dir)
+	insert_origin = needle_entry_point(insert_dir) - insert_dir * NEEDLE_AIR_GAP   # starts in the air, above the surface
+	insert_ray_from = last_ray_from
+	insert_depth = 0.0
+	needle_pivot.visible = true
+	update_needle_visual()
+	trigger_probe_animation()
+	var fx = get_node_or_null("VisualFX")
+	if fx:
+		fx.hit_effect(insert_origin + insert_dir * NEEDLE_AIR_GAP, 1, false) # small spark burst at the entry point
+
+func cancel_insertion() -> void:
+	is_inserting = false
+	if needle_pivot:
+		needle_pivot.visible = false
+		insert_tip.visible = false
+
+# The needle is held by the right arm (arm_pivot), so it comes IN FROM THE SIDE: you see it travel forward
+# into the liver. Its line goes from the hand through a point on your cursor ray.
+# AIM_CONVERGE_ON_TARGET = true: that point is at the target's depth, so "cursor on the target" means the needle
+# line passes through the target (2D scoring for now). false = the depth of the liver centre (real parallax).
+const AIM_CONVERGE_ON_TARGET: bool = true
+func needle_axis_for(ray_dir: Vector3) -> Vector3:
+	var hand = arm_pivot.global_position
+	var ref_pos = last_hit_pos
+	if AIM_CONVERGE_ON_TARGET and target_sphere and target_sphere.visible:
+		ref_pos = target_sphere.global_position
+	elif liver_mesh:
+		ref_pos = liver_mesh.global_position
+	var t = max((ref_pos - last_ray_from).dot(ray_dir.normalized()), 0.05)
+	var p = last_ray_from + ray_dir.normalized() * t
+	return (p - hand).normalized()
+
+# Where that needle line first touches the liver surface.
+func needle_entry_point(axis: Vector3) -> Vector3:
+	var hand = arm_pivot.global_position
+	var r = get_world_3d().direct_space_state.intersect_ray(PhysicsRayQueryParameters3D.create(hand, hand + axis * 3.0))
+	if r and r.position.y >= -0.085:
+		return r.position
+	return last_hit_pos
+
+# Place the whole (fixed length) needle: tip at `tip`, pointing along `dir`.
+func place_needle(tip: Vector3, dir: Vector3) -> void:
+	needle_pivot.global_position = tip
+	var up = Vector3.UP if abs(dir.dot(Vector3.UP)) < 0.98 else Vector3.RIGHT
+	needle_pivot.look_at(tip + dir, up)
+	var z = max(zoom_target_scale, 0.5)
+	var r = 0.0013 * z
+	var cyl = needle_mesh.mesh as CylinderMesh
+	cyl.height = NEEDLE_LENGTH
+	cyl.top_radius = r
+	cyl.bottom_radius = r
+	needle_mesh.position = Vector3(0, 0, NEEDLE_LENGTH * 0.5)   # shaft runs from the tip (z=0) back to the hub
+	needle_mat.set_shader_parameter("half_len", NEEDLE_LENGTH * 0.5)
+	needle_mat.set_shader_parameter("radius", r)
+	needle_hub.position = Vector3(0, 0, NEEDLE_LENGTH)
+	needle_hub.scale = Vector3.ONE * z
+	insert_tip.visible = guided_mode
+	insert_tip.global_position = tip
+	insert_tip.scale = Vector3.ONE * z
+	# handle colour code: GREEN = the needle is outside the liver, RED = the tip is inside the liver
+	var inside_liver = needle_state() == 2
+	var ic = Color(1.0, 0.12, 0.10) if inside_liver else Color(0.10, 1.0, 0.25)
+	for m in indicator_mats:
+		m.albedo_color = Color(ic.r, ic.g, ic.b, m.albedo_color.a)
+		m.emission = ic
+		m.emission_energy_multiplier = 1.6
+	if arm_body_mat:
+		arm_body_mat.albedo_color = ic
+		arm_body_mat.emission = ic
+		arm_body_mat.emission_energy_multiplier = 0.9
+
+# 0 = above the liver (in air), 1 = pressing the surface (tissue tenting), 2 = inside the liver
+func needle_state() -> int:
+	if not is_inserting:
+		return 0
+	var inside = insert_depth - NEEDLE_AIR_GAP
+	if inside <= 0.0005:
+		return 0
+	if inside < NEEDLE_PUNCTURE:
+		return 1
+	return 2
+
+# how far the tip is below the liver surface (m); negative = still in the air
+func needle_inside_depth() -> float:
+	return insert_depth - NEEDLE_AIR_GAP if is_inserting else -NEEDLE_AIR_GAP
+
+func update_needle_visual() -> void:
+	place_needle(insert_origin + insert_dir * insert_depth, insert_dir)
+
+# Not stabbing: the needle follows the cursor (tip on the liver surface under the cursor).
+func update_needle_hover() -> void:
+	if is_inserting or needle_pivot == null:
+		return
+	if Time.get_ticks_msec() < needle_hold_until:
+		return
+	if current_mode == GameMode.SLICE:      # Task 2: the needle is the scalpel, slice_cut.gd places it
+		needle_pivot.visible = has_aim_hit and not game_over and slice_cut.guide.size() > 1
+		insert_tip.visible = false
+		return
+	var show = current_mode == GameMode.PROBE and has_aim_hit and not game_over
+	needle_pivot.visible = show
+	if not show:
+		insert_tip.visible = false
+		return
+	var dir = needle_axis_for(last_ray_dir)
+	place_needle(needle_entry_point(dir) - dir * NEEDLE_AIR_GAP, dir)
+
+# Two-hand control (like two VR controllers):
+#   right hand = mouse  -> aims the needle (x/y on the liver)
+#   left hand  = W / S  -> pushes the needle DEEPER / pulls it back (depth), the second arm (gripper) does it
+#   left click          -> stab: score the needle where it is now
+func update_insertion(delta: float) -> void:
+	if game_over:
+		if is_inserting:
+			cancel_insertion()
+		return
+	var w_key = Input.is_key_pressed(KEY_W)
+	var s_key = Input.is_key_pressed(KEY_S)
+	if not is_inserting:
+		if w_key and current_mode == GameMode.PROBE and has_aim_hit and Time.get_ticks_msec() >= needle_hold_until:
+			start_insertion()      # first W press locks the aim and starts the push
+		else:
+			return
+	var speed = INSERT_SPEED_FINE if Input.is_key_pressed(KEY_CTRL) else INSERT_SPEED
+	var move = (1.0 if w_key else 0.0) - (1.0 if s_key else 0.0)
+	insert_depth = clamp(insert_depth + move * speed * delta, 0.0, INSERT_MAX)
+	if move < 0.0 and insert_depth <= 0.0005:
+		cancel_insertion()         # pulled all the way out: aim is free again
+		return
+	# (no table any more: the needle can only be stopped by INSERT_MAX)
+	update_needle_visual()
+	var tail = "W deeper | S back | click = stab | [2] side view"
+	update_hud(("TUTORIAL: " if guided_mode else "") + "needle depth %.0f mm  |  %s" % [max(needle_inside_depth(), 0.0) * 1000.0, tail])
+
+# Release: score the real 3D distance from the needle tip to the target centre.
+func finish_insertion() -> void:
+	is_inserting = false
+	if SCORE_DEPTH and insert_depth < 0.003:
+		cancel_insertion()
+		update_hud("Hold W to push the needle in first, then click")
+		return
+	var t = target_sphere.global_position
+	var tip = insert_origin + insert_dir * insert_depth
+	var error_mm = tip.distance_to(t) * 1000.0
+	var along = (t - insert_origin).dot(insert_dir)
+	var depth_err_mm = (insert_depth - along) * 1000.0
+	var side_mm = (t - insert_origin).cross(insert_dir).length() * 1000.0
+	if not SCORE_DEPTH:
+		error_mm = side_mm                       # 2D scoring: the line through the cursor vs the target
+		place_marker(insert_origin + insert_dir * max(along, 0.0))   # marker where the line passes the target's depth
+	else:
+		place_marker(tip)
+	errors_mm.append(error_mm)
+	# full marks zone: inside the pass distance (50-100 pts). Near misses still earn partial points
+	# (linear down to 0 at 3x the pass distance), so the score always reacts to your stab.
+	var pass_mm = probe_pass_mm()
+	var round_points = 0
+	if error_mm < pass_mm:
+		round_points = int(clamp(100.0 - ((error_mm / target_scale_total()) * 5.0), 50, 100))
+	elif error_mm < pass_mm * 3.0:
+		round_points = int(49.0 * (1.0 - (error_mm - pass_mm) / (pass_mm * 2.0)))
+	total_score += round_points
+	stab_log.append({
+		"round": current_round, "entry": insert_origin + insert_dir * NEEDLE_AIR_GAP, "tip": tip, "dir": insert_dir,
+		"target": t, "target_scale": target_scale_total(), "error": error_mm, "points": round_points,
+		"side": side_mm, "depth_err": depth_err_mm, "pass_mm": pass_mm, "size": round_target_scale,
+	})
+	var fx = get_node_or_null("VisualFX")
+	if fx:
+		fx.hit_effect(tip, round_points)
+	var where = "too deep" if depth_err_mm > 0.0 else "too shallow"
+	var detail = "sideways %.1f mm, %s by %.1f mm" % [side_mm, where, abs(depth_err_mm)]
+	needle_hold_until = Time.get_ticks_msec() + 1400   # the needle stays in place for a moment so you see where it ended
+	if current_round < max_rounds:
+		current_round += 1
+		spawn_new_target()
+		update_hud("Error %.1f mm (+%d pts): %s  >  next: %d%% size, pass under %.1f mm" % [error_mm, round_points, detail, int(round_target_scale * 100.0), PROBE_PASS_MM * round_target_scale])
+	else:
+		game_over = true
+		var avg_error = 0.0
+		for e in errors_mm: avg_error += e
+		avg_error /= errors_mm.size()
+		label.text = "GAME OVER | Score: %d/%d | Avg Error: %.2f mm | [R] Replay | [M] Menu" % [total_score, max_rounds * 100, avg_error]
+		if current_mode == GameMode.PROBE:
+			show_review()
+
+# Sideways miss distance (mm) between the aiming ray and the target centre.
+# The target sits inside the liver, so the laser hits the liver surface far in front of it;
+# measuring along the ray ignores that depth and scores how well you aimed at the target.
+func probe_miss_mm() -> float:
+	var to_target = target_sphere.global_position - last_ray_from
+	return to_target.cross(last_ray_dir).length() * 1000.0
 
 func trigger_probe_animation() -> void:
 	if is_thrusting:
@@ -477,10 +1201,10 @@ func add_slice_point(pos: Vector3) -> void:
 	sphere.radius = 0.0028
 	sphere.height = 0.0056
 	var mat = StandardMaterial3D.new()
-	if err_mm < 5.0:
+	if err_mm < slice_pass_mm() * 0.5:
 		mat.albedo_color = Color.GREEN
-	elif err_mm < 10.0:
-		mat.albedo_color = Color.YELLOW
+	elif err_mm < slice_pass_mm():
+		mat.albedo_color = Color(1.0, 0.62, 0.18) # amber
 	else:
 		mat.albedo_color = Color.RED
 	mat.emission_enabled = true
@@ -490,6 +1214,22 @@ func add_slice_point(pos: Vector3) -> void:
 	dot.global_position = pos
 	add_child(dot)
 	slice_dots.append(dot)
+
+# Called by slice_cut.gd when you lift the blade after a long enough cut.
+func slice_round_done(mean_lat: float, mean_dep: float, max_lat: float, cov: float, pts: int) -> void:
+	errors_mm.append(mean_lat + 0.5 * mean_dep)
+	total_score += pts
+	var msg = "Sideways %.1f mm (worst %.1f) | depth off %.1f mm | covered %d%% | +%d pts" % [mean_lat, max_lat, mean_dep, int(cov * 100.0), pts]
+	if current_round < max_rounds:
+		label.text = "ROUND %d/%d done  >  %s | next: longer, more curved, deeper" % [current_round, max_rounds, msg]
+		current_round += 1
+		get_tree().create_timer(1.8).timeout.connect(spawn_new_slice_plane)
+	else:
+		game_over = true
+		var avg_err = 0.0
+		for e in errors_mm: avg_err += e
+		avg_err /= errors_mm.size()
+		label.text = "SLICE COMPLETE | Score: %d/%d | Avg error: %.2f mm | last: %s | [R] Replay | [M] Menu" % [total_score, max_rounds * 100, avg_err, msg]
 
 func evaluate_slice() -> void:
 	if slice_points.size() < 4:
@@ -509,14 +1249,14 @@ func evaluate_slice() -> void:
 	errors_mm.append(mean_err)
 
 	var round_points = 0
-	if mean_err < 10.0:
-		round_points = int(clamp(100.0 - (mean_err * 6.0), 40, 100))
+	if mean_err < slice_pass_mm():
+		round_points = int(clamp(100.0 - ((mean_err / (slice_pass_mm() / 10.0)) * 6.0), 40, 100))
 	total_score += round_points
 
 	if current_round < max_rounds:
 		current_round += 1
 		spawn_new_slice_plane()
-		update_hud("Mean: %.2f mm | Max: %.2f mm (+%d pts) | Next plane ready!" % [mean_err, max_err, round_points])
+		update_hud("Mean: %.2f mm | Max: %.2f mm (+%d pts) | Next plane: steeper, pass under %.0f mm" % [mean_err, max_err, round_points, slice_pass_mm()])
 	else:
 		game_over = true
 		var avg_err = 0.0
@@ -556,6 +1296,8 @@ func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var zoom_step = 0.015 if Input.is_key_pressed(KEY_SHIFT) else 0.03
 		if event.button_index == MOUSE_BUTTON_WHEEL_UP and event.pressed:
+			if has_aim_hit:
+				zoom_focus = last_hit_pos
 			distance = clamp(distance - zoom_step, 0.22, 0.85)
 			update_camera()
 		elif event.button_index == MOUSE_BUTTON_WHEEL_DOWN and event.pressed:
@@ -571,54 +1313,66 @@ func _unhandled_input(event: InputEvent) -> void:
 			update_camera()
 
 		if event.button_index == MOUSE_BUTTON_LEFT and not game_over:
-			if current_mode == GameMode.PROBE and event.pressed:
-				trigger_probe_animation()
-				if has_aim_hit:
-					place_marker(last_hit_pos)
-					var error_mm = last_hit_pos.distance_to(target_sphere.global_position) * 1000.0
-					errors_mm.append(error_mm)
-					var round_points = int(clamp(100.0 - (error_mm * 5.0), 50, 100)) if error_mm < 10.0 else 0
-					total_score += round_points
-
-					if current_round < max_rounds:
-						current_round += 1
-						spawn_new_target()
-						update_hud("Error: %.2f mm (+%d pts) | Next target spawned!" % [error_mm, round_points])
-					else:
-						game_over = true
-						var avg_error = 0.0
-						for e in errors_mm: avg_error += e
-						avg_error /= errors_mm.size()
-						label.text = "GAME OVER | Score: %d/%d | Avg Error: %.2f mm | [R] Replay | [M] Menu" % [total_score, max_rounds * 100, avg_error]
+			if current_mode == GameMode.PROBE:
+				if event.pressed:
+					if is_inserting:
+						finish_insertion()            # stab with the depth you pushed to
+					elif has_aim_hit:
+						start_insertion()             # quick poke without W
+						finish_insertion()
 
 			elif current_mode == GameMode.SLICE:
 				if event.pressed:
-					is_slicing = true
-					clear_slice_dots()
-					slice_points.clear()
+					slice_cut.press()             # start cutting along the guide
 				else:
-					is_slicing = false
-					evaluate_slice()
+					slice_cut.release()           # lift the blade: score the cut
 
 	if event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_T:
+		if event.keycode == KEY_1:
+			set_camera_view(0.0, -85.0)   # top view
+		elif event.keycode == KEY_2:
+			set_camera_view(0.0, -8.0)    # side view
+		elif event.keycode == KEY_3:
+			set_camera_view(35.0, -35.0)  # angled view
+		elif event.keycode == KEY_V:
+			var fx = get_node_or_null("VisualFX")
+			if fx:
+				fx.side_user_set = true
+				fx.side_on = not fx.side_on
+		elif event.keycode == KEY_T:
 			set_liver_visibility(!liver_visible)
 		elif event.keycode == KEY_M:
 			show_main_menu()
 		elif event.keycode == KEY_R and game_over:
 			if current_mode == GameMode.PROBE:
-				start_probe_task()
+				start_probe_task(guided_mode)
 			elif current_mode == GameMode.SLICE:
 				start_slice_task()
 
 func update_hud(msg: String) -> void:
-	label.text = "Round %d/%d | Score: %d | %s" % [current_round, max_rounds, total_score, msg]
+	label.text = "ROUND %d/%d  >  %s" % [current_round, max_rounds, msg]
 
+# Camera presets (keys 1/2/3): looking from two directions is how you judge depth.
+func set_camera_view(new_yaw: float, new_pitch: float) -> void:
+	yaw = new_yaw
+	pitch = new_pitch
+	update_camera()
+
+var zoom_focus: Vector3 = Vector3.ZERO   # where the camera zooms to (the point under the cursor when you scroll in)
 func update_camera() -> void:
+	# Shrink the robotic arm as the camera zooms in, so it never blocks the liver.
+	arm_scale = clamp(distance / ARM_BASE_DISTANCE, ARM_MIN_SCALE, 1.0)
+	zoom_target_scale = clamp(distance / ARM_BASE_DISTANCE, TARGET_MIN_ZOOM_SCALE, 1.0)
+	apply_target_scale()
+	apply_zoom_scales()
+	if arm_pivot:
+		arm_pivot.scale = Vector3.ONE * arm_scale
 	var rot = Basis.from_euler(Vector3(deg_to_rad(pitch), deg_to_rad(yaw), 0.0))
-	camera.position = rot * Vector3(0, 0, distance)
-	camera.position.y = max(camera.position.y, -0.02) # Never drop below tabletop height
-	camera.look_at(Vector3.ZERO, Vector3.UP)
+	# zoom-in moves the view centre toward zoom_focus, so you zoom into the place you are working on
+	var zt = clamp(1.0 - (distance - 0.22) / (ARM_BASE_DISTANCE - 0.22), 0.0, 1.0)
+	var centre = Vector3.ZERO.lerp(zoom_focus, zt * 0.9)
+	camera.position = centre + rot * Vector3(0, 0, distance)
+	camera.look_at(centre, Vector3.UP)
 
 func place_marker(pos: Vector3) -> void:
 	if marker: marker.queue_free()
@@ -631,6 +1385,7 @@ func place_marker(pos: Vector3) -> void:
 	sphere.material = mat
 	marker.mesh = sphere
 	marker.position = pos
+	marker.scale = Vector3.ONE * zoom_target_scale
 	add_child(marker)
 var saved_volume: float = 0.20
 var saved_brightness: float = 0.78

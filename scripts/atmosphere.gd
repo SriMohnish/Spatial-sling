@@ -63,9 +63,10 @@ func setup_environment_and_lights() -> void:
 	env.background_mode = Environment.BG_SKY
 
 	var sky = Sky.new()
-	if ResourceLoader.exists("res://hospital.hdr"):
+	var hdr_path = _first_existing(["res://assets/hospital.hdr", "res://hospital.hdr"])
+	if hdr_path != "":
 		var pano = PanoramaSkyMaterial.new()
-		pano.panorama = load("res://hospital.hdr")
+		pano.panorama = load(hdr_path)
 		sky.sky_material = pano
 	else:
 		var proc_sky = ProceduralSkyMaterial.new()
@@ -264,7 +265,7 @@ func enhance_liver_materials() -> void:
 		var mat = StandardMaterial3D.new()
 
 		if "tumor" in n or "_tu" in n:
-			# Distinct orange-red tumor (won't clash with neon green Task 1 target)
+			# Distinct orange-red tumor (won't clash with the neon green Task 1 target)
 			mat.albedo_color = Color(1.0, 0.36, 0.12)
 			mat.roughness = 0.30
 			mat.emission_enabled = true
@@ -294,7 +295,7 @@ func enhance_liver_materials() -> void:
 			portal_mats.append(mat)
 	# Replace the outer liver branch in enhance_liver_materials()
 		elif "liver" in n or "_liv" in n:
-			mat.albedo_color = Color(0.62, 0.20, 0.17, 0.44)
+			mat.albedo_color = Color(0.56, 0.30, 0.27, 0.44) # less saturated, more natural tissue
 			mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 			mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 			mat.roughness = 0.42
@@ -313,17 +314,24 @@ func enhance_liver_materials() -> void:
 	liver_spot.shadow_enabled = false
 	add_child(liver_spot)
 
+func _first_existing(paths: Array) -> String:
+	for path in paths:
+		if ResourceLoader.exists(path):
+			return path
+	return ""
+
 func setup_background_music() -> void:
 	audio_player = AudioStreamPlayer.new()
 	audio_player.volume_db = -14.0
 	add_child(audio_player)
 
-	if ResourceLoader.exists("res://bgm.ogg"):
-		audio_player.stream = load("res://bgm.ogg")
-		audio_player.play()
-		return
-	elif ResourceLoader.exists("res://bgm.mp3"):
-		audio_player.stream = load("res://bgm.mp3")
+	# Shared assets live in res://assets/ (see README); the project root is checked too.
+	var bgm_path = _first_existing(["res://assets/bgm.ogg", "res://assets/bgm.mp3", "res://bgm.ogg", "res://bgm.mp3"])
+	if bgm_path != "":
+		var bgm = load(bgm_path)
+		if bgm is AudioStreamMP3 or bgm is AudioStreamOggVorbis:
+			bgm.loop = true
+		audio_player.stream = bgm
 		audio_player.play()
 		return
 
